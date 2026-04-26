@@ -1,0 +1,454 @@
+Complete EKS - IRSA & Ingress Setup Guide
+Cluster: my-eks-cluster11 | Region: us-east-1
+---
+🔷 PART 1 — IRSA Setup
+Step 1 — Associate OIDC Provider
+```bash
+eksctl utils associate-iam-oidc-provider \
+  --cluster my-eks-cluster11 \
+  --region us-east-1 \
+  --approve
+```
+Step 2 — Create S3 Service Account
+```bash
+eksctl create iamserviceaccount \
+  --name s3-access-sa \
+  --namespace default \
+  --cluster my-eks-cluster11 \
+  --region us-east-1 \
+  --attach-policy-arn arn:aws:iam::aws:policy/AmazonS3FullAccess \
+  --approve \
+  --override-existing-serviceaccounts
+```
+Step 3 — Verify Service Account
+```bash
+kubectl describe sa s3-access-sa
+# Check annotation: eks.amazonaws.com/role-arn present ✅
+```
+---
+🔷 PART 2 — Ingress / LB Controller Setup
+Step 1 — Download IAM Policy
+```bash
+curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v2.11.0/docs/install/iam_policy.json
+```
+Step 2 — Create IAM Policy in AWS
+```bash
+aws iam create-policy \
+  --policy-name AWSLoadBalancerControllerIAMPolicy \
+  --policy-document file://iam_policy.json
+```
+Step 3 — Create LB Controller Service Account
+```bash
+eksctl create iamserviceaccount \
+  --name aws-load-balancer-controller \
+  --namespace kube-system \
+  --cluster my-eks-cluster11 \
+  --region us-east-1 \
+  --attach-policy-arn arn:aws:iam::439481669447:policy/AWSLoadBalancerControllerIAMPolicy \
+  --approve \
+  --override-existing-serviceaccounts
+```
+Step 4 — Install Helm
+```bash
+curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+helm version
+```
+Step 5 — Add EKS Helm Repo
+```bash
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update eks
+```
+Step 6 — Install LB Controller
+```bash
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+  -n kube-system \
+  --set clusterName=my-eks-cluster11 \
+  --set serviceAccount.create=false \
+  --set serviceAccount.name=aws-load-balancer-controller
+```
+Step 7 — Verify LB Controller
+```bash
+kubectl get pods -n kube-system | grep aws-load-balancer
+```
+---
+🔷 PART 3 — DynamoDB Setup
+Step 1 — Create DynamoDB Table in AWS Console
+Table name: aviz-students
+Partition key: StudentId
+Step 2 — Create DynamoDB Service Account
+```bash
+eksctl create iamserviceaccount \
+  --name dynamodb-sa \
+  --namespace default \
+  --cluster my-eks-cluster11 \
+  --region us-east-1 \
+  --attach-policy-arn arn:aws:iam::aws:policy/AmazonDynamoDBFullAccess \
+  --approve \
+  --override-existing-serviceaccounts
+```
+---
+🔷 PART 4 — Manifest Files
+1. configmap.yml
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aviz-app-code
+  namespace: default
+data:
+  app.py: |
+    from flask import Flask, request, redirect
+    import boto3, uuid, os
+    from datetime import datetime
+
+    app = Flask(__name__)
+    TABLE  = os.getenv("DYNAMODB_TABLE", "aviz-students")
+    REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    ddb    = boto3.resource("dynamodb", region_name=REGION)
+    table  = ddb.Table(TABLE)
+
+    HTML = """<!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8"/>
+      <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+      <title>Aviz Academy - Student Registration</title>
+      <style>
+        *{{margin:0;padding:0;box-sizing:border-box}}
+        body{{font-family:Arial,sans-serif;background:#0A1628;color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:2rem}}
+        .header{{text-align:center;margin-bottom:2rem}}
+        .logo{{color:#E8580A;letter-spacing:3px;font-weight:bold;font-size:0.9rem}}
+        .header h1{{font-size:1.8rem;margin:0.4rem 0}}
+        .header p{{color:#888;font-size:0.85rem;font-style:italic}}
+        .sub{{margin-top:0.3rem;color:#555;font-size:0.75rem}}
+        .container{{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;width:100%;max-width:900px}}
+        @media(max-width:700px){{.container{{grid-template-columns:1fr}}}}
+        .card{{background:#0F2040;border:1px solid #1e3a5f;border-radius:10px;padding:1.5rem}}
+        .card h2{{color:#E8580A;font-size:1rem;margin-bottom:1rem;border-bottom:1px solid #1e3a5f;padding-bottom:0.5rem}}
+        label{{display:block;font-size:0.8rem;color:#aaa;margin-bottom:0.3rem;margin-top:0.8rem}}
+        input,select{{width:100%;background:#0A1628;border:1px solid #1e3a5f;color:#fff;padding:0.6rem 0.8rem;border-radius:6px;font-size:0.9rem}}
+        input:focus,select:focus{{outline:none;border-color:#E8580A}}
+        select option{{background:#0A1628}}
+        .btn{{margin-top:1.2rem;width:100%;background:#E8580A;color:#fff;border:none;padding:0.75rem;border-radius:6px;font-size:0.95rem;font-weight:bold;cursor:pointer}}
+        .btn:hover{{background:#c74a08}}
+        .flash{{padding:0.6rem 1rem;border-radius:6px;margin-bottom:1rem;font-size:0.85rem}}
+        .flash.ok{{background:#0d3320;border:1px solid #1a6b40;color:#4ade80}}
+        .flash.err{{background:#3a0d0d;border:1px solid #6b1a1a;color:#f87171}}
+        table{{width:100%;border-collapse:collapse;font-size:0.82rem}}
+        th{{color:#E8580A;text-align:left;padding:0.5rem 0.4rem;border-bottom:1px solid #1e3a5f;font-weight:600}}
+        td{{padding:0.45rem 0.4rem;border-bottom:1px solid #122040;color:#ccc;vertical-align:top}}
+        tr:last-child td{{border-bottom:none}}
+        .badge{{display:inline-block;background:#E8580A;color:#fff;border-radius:10px;padding:0.15rem 0.5rem;font-size:0.7rem;font-weight:bold}}
+        .empty{{color:#555;font-size:0.85rem;margin-top:1rem}}
+        .count{{float:right;color:#555;font-size:0.78rem;font-weight:normal;margin-top:2px}}
+        .footer{{margin-top:2rem;color:#444;font-size:0.78rem;text-align:center}}
+        .footer a{{color:#E8580A;text-decoration:none}}
+      </style>
+    </head>
+    <body>
+      <div class="header">
+        <div class="logo">AVIZ ACADEMY</div>
+        <h1>Student Registration</h1>
+        <p>"Learn by Doing, Not Just Watching" &mdash; Avinash Reddy Thipparthi</p>
+        <p class="sub">EKS Pod &rarr; IRSA &rarr; DynamoDB ({table}) &nbsp;|&nbsp; Region: {region}</p>
+      </div>
+      <div class="container">
+        <div class="card">
+          <h2>Register a Student</h2>
+          {flash}
+          <form method="POST" action="/register">
+            <label>Full Name</label>
+            <input type="text" name="name" placeholder="e.g. Ravi Kumar" required/>
+            <label>Email</label>
+            <input type="email" name="email" placeholder="ravi@example.com" required/>
+            <label>Batch</label>
+            <select name="batch">
+              <option>Batch 8</option>
+              <option>Batch 7</option>
+              <option>Batch 6</option>
+            </select>
+            <label>Course</label>
+            <select name="course">
+              <option>AWS + DevSecOps</option>
+              <option>AWS Solutions Architect</option>
+              <option>Kubernetes and EKS</option>
+            </select>
+            <button type="submit" class="btn">Save to DynamoDB</button>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Registered Students <span class="count">{count} records</span></h2>
+          {table_html}
+        </div>
+      </div>
+    </body>
+    </html>"""
+
+    def fetch_students():
+        try:
+            items = table.scan().get("Items", [])
+            return sorted(items, key=lambda x: x.get("EnrolledAt", ""), reverse=True)
+        except Exception as e:
+            print(f"[ERR] scan failed: {e}")
+            return []
+
+    def render_table(students):
+        if not students:
+            return '<p class="empty">No records yet. Register the first student!</p>'
+        rows = "".join(
+            f"<tr><td><strong style='color:#fff'>{s.get('Name','')}</strong>"
+            f"<br><span style='color:#555;font-size:0.75rem'>{s.get('Email','')}</span></td>"
+            f"<td><span class='badge'>{s.get('Batch','')}</span></td>"
+            f"<td style='color:#888;font-size:0.75rem'>{s.get('EnrolledAt','')[:10]}</td></tr>"
+            for s in students
+        )
+        return (f"<table><thead><tr><th>Name</th><th>Batch</th><th>Date</th></tr></thead>"
+                f"<tbody>{rows}</tbody></table>")
+
+    @app.route("/", methods=["GET"])
+    def index():
+        msg = request.args.get("msg", "")
+        flash = ""
+        if msg == "ok":
+            flash = '<div class="flash ok">Student saved to DynamoDB!</div>'
+        elif msg == "err":
+            flash = '<div class="flash err">Error writing to DynamoDB. Check pod logs.</div>'
+        students = fetch_students()
+        return HTML.format(flash=flash, table_html=render_table(students),
+                           count=len(students), region=REGION, table=TABLE)
+
+    @app.route("/register", methods=["POST"])
+    def register():
+        try:
+            item = {
+                "StudentId" : str(uuid.uuid4())[:8],
+                "Name"      : request.form["name"],
+                "Email"     : request.form["email"],
+                "Batch"     : request.form["batch"],
+                "Course"    : request.form["course"],
+                "EnrolledAt": datetime.utcnow().isoformat()
+            }
+            table.put_item(Item=item)
+            return redirect("/?msg=ok")
+        except Exception as e:
+            print(f"[ERR] DynamoDB write failed: {e}")
+            return redirect("/?msg=err")
+
+    @app.route("/health")
+    def health():
+        return {"status": "ok"}, 200
+
+    if __name__ == "__main__":
+        app.run(host="0.0.0.0", port=5000)
+```
+---
+2. deployment.yml
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aviz-app
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aviz-app
+  template:
+    metadata:
+      labels:
+        app: aviz-app
+    spec:
+      serviceAccountName: s3-access-sa
+      containers:
+        - name: flask-app
+          image: python:3.12-slim
+          command: ["/bin/bash", "-c"]
+          args:
+            - pip install flask boto3 --quiet && python /app/app.py
+          ports:
+            - containerPort: 5000
+          env:
+            - name: DYNAMODB_TABLE
+              value: "aviz-students"
+            - name: AWS_DEFAULT_REGION
+              value: "us-east-1"
+          volumeMounts:
+            - name: app-code
+              mountPath: /app
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 20
+            periodSeconds: 5
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "300m"
+      volumes:
+        - name: app-code
+          configMap:
+            name: aviz-app-code
+```
+---
+3. cal-app.yml
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cal-deployment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cal-app
+  template:
+    metadata:
+      labels:
+        app: cal-app
+    spec:
+      containers:
+        - name: cal-app-container
+          image: thipparthiavinash/mycalapp-awar05
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cal-service
+spec:
+  selector:
+    app: cal-app
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+      nodePort: 30000
+  type: NodePort
+```
+---
+4. ingres.yml
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: aviz-service
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: aviz-app
+  ports:
+    - port: 80
+      targetPort: 5000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aviz-ingress
+  namespace: default
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+spec:
+  rules:
+    - host: aviz.daws-84job.sbs
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: aviz-service
+                port:
+                  number: 80
+    - host: cal.daws-84job.sbs
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cal-service
+                port:
+                  number: 8080
+```
+---
+🔷 PART 5 — Apply All Files
+```bash
+kubectl apply -f configmap.yml
+kubectl apply -f deployment.yml
+kubectl apply -f cal-app.yml
+kubectl apply -f ingres.yml
+```
+Verify Everything
+```bash
+kubectl get pods
+kubectl get svc
+kubectl get ingress
+kubectl get pods -n kube-system | grep aws-load-balancer
+```
+---
+🔷 PART 6 — Route53 Setup
+Go to Route53 → Hosted Zones → daws-84job.sbs
+Create A record:
+Name: aviz → Alias to ALB → us-east-1
+Create A record:
+Name: cal → Alias to ALB → us-east-1
+---
+🔷 PART 7 — Complete Request Flow
+```
+Browser: aviz.daws-84job.sbs
+        ↓
+Route53 → resolves to ALB IP
+        ↓
+ALB receives request
+reads Host header: aviz.daws-84job.sbs
+        ↓
+Ingress Listener Rule matches
+        ↓
+aviz-service (ClusterIP - port 80)
+selector: app=aviz-app
+        ↓
+aviz Pod (Flask - port 5000)
+serviceAccountName: s3-access-sa
+        ↓
+IRSA → IAM Role → DynamoDB
+table: aviz-students | region: us-east-1
+```
+---
+🔷 PART 8 — Troubleshoot Order
+```
+Step 1: kubectl get ingress
+        kubectl describe ingress aviz-ingress
+
+Step 2: kubectl get pods -n kube-system | grep aws-load-balancer
+        kubectl logs -n kube-system -l app.kubernetes.io/name=aws-load-balancer-controller
+
+Step 3: kubectl get svc
+        kubectl describe svc aviz-service
+
+Step 4: kubectl get pods
+        kubectl logs <pod-name>
+
+Step 5: AWS Console → ALB → Target Groups → Check healthy targets
+        AWS Console → ALB → Listeners → Check rules
+
+Step 6: kubectl exec -it <pod-name> -- /bin/sh
+        curl localhost:5000/
+```
+Common Issues:
+Problem	Cause	Fix
+No ADDRESS in ingress	LB Controller not running	Check controller pod logs
+404 error	Wrong path in ingress	curl inside pod to verify path
+502/503 error	Pod not ready	Check pod logs
+Targets unhealthy	Wrong targetPort	Fix port in service
+OIDC error	OIDC not associated	Run associate-iam-oidc-provider
+Host not routing	Host header mismatch	Check ingress host rules
